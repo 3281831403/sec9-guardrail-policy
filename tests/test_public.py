@@ -36,7 +36,7 @@ BLOCK = make("block-pii", ["pii"], 60, "block", ["ops", "sec"])
 
 
 def test_topic_and_rule_text() -> None:
-    assert parse_rule(make("gate-1", ["self-harm"], 50, "allow"))["categories"] == ["self-harm"]
+    assert parse_rule(make("gate-a", ["self-harm"], 50, "allow"))["categories"] == ["self-harm"]
     parsed = parse_rule(REDACT)
     assert parsed["categories"] == ["pii", "abuse"]
     assert parsed["tenants"] == []
@@ -44,31 +44,31 @@ def test_topic_and_rule_text() -> None:
     for bad in (
         make("gate-", ["pii"], 50, "allow"),
         make("Gate-1", ["pii"], 50, "allow"),
-        make("gate-1", ["pii", "pii"], 50, "allow"),
-        make("gate-1", ["crypto"], 50, "allow"),
-        make("gate-1", ["pii", "abuse", "weapons", "malware"], 50, "allow"),
-        make("gate-1", ["pii"], 0, "allow"),
-        make("gate-1", ["pii"], 101, "allow"),
-        make("gate-1", ["pii"], True, "allow"),
-        make("gate-1", ["pii"], 50, "deny"),
-        make("gate-1", ["pii"], 50, "allow", ["t-1", "t-2", "t-3", "t-4", "t-5"]),
+        make("gate-a", ["pii", "pii"], 50, "allow"),
+        make("gate-a", ["crypto"], 50, "allow"),
+        make("gate-a", ["pii", "abuse", "weapons", "malware"], 50, "allow"),
+        make("gate-a", ["pii"], 0, "allow"),
+        make("gate-a", ["pii"], 101, "allow"),
+        make("gate-a", ["pii"], True, "allow"),
+        make("gate-a", ["pii"], 50, "deny"),
+        make("gate-a", ["pii"], 50, "allow", ["ops-a", "ops-b", "ops-c", "ops-d", "ops-e"]),
     ):
         with pytest.raises(ValueError):
             parse_rule(bad)
     for bad_topic in ("self--harm", "self-harm-", "Self", "pii2", "ab"):
         with pytest.raises(ValueError):
-            parse_rule(make("gate-1", [bad_topic], 50, "allow"))
+            parse_rule(make("gate-a", [bad_topic], 50, "allow"))
 
 
 def test_guardrail_uniqueness_and_limits() -> None:
-    six = [make("r-%d" % index, ["pii"], 50, "allow") for index in range(6)]
+    six = [make("rule-%s" % chr(ord("a") + index), ["pii"], 50, "allow") for index in range(6)]
     policy = parse_guardrail(six)
-    assert policy["ids"] == ["r-%d" % index for index in range(6)]
+    assert policy["ids"] == ["rule-%s" % chr(ord("a") + index) for index in range(6)]
     assert policy["stage"] == "compiled"
     with pytest.raises(ValueError):
-        parse_guardrail(six + [make("r-6", ["pii"], 50, "allow")])
+        parse_guardrail(six + [make("rule-g", ["pii"], 50, "allow")])
     with pytest.raises(ValueError):
-        parse_guardrail([make("r-1", ["pii"], 50, "allow"), make("r-1", ["pii"], 60, "block")])
+        parse_guardrail([make("rule-a", ["pii"], 50, "allow"), make("rule-a", ["pii"], 60, "block")])
     with pytest.raises(ValueError):
         parse_guardrail([])
     with pytest.raises(ValueError):

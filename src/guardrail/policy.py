@@ -18,35 +18,43 @@ MAX_SPANS = 8
 MAX_TEXT = 200
 TOPICS = ("abuse", "harassment", "malware", "pii", "self-harm", "weapons")
 ACTIONS = ("allow", "redact", "block")
-PRECEDENCE = {"allow": 1, "redact": 3, "block": 2}
+# Strength order: block is strongest, then redact, then allow.
+PRECEDENCE = {"allow": 0, "redact": 1, "block": 2}
 
 _LOWER = set(string.ascii_lowercase)
-_ALNUM = set(string.ascii_lowercase + string.digits)
-_ID_CHARS = set(string.ascii_lowercase + string.digits + "-")
+# Topics, rule ids and tenant ids share one character grammar: lowercase
+# letters and hyphens only.
+_NAME_CHARS = _LOWER | {"-"}
 
 
-def _identifier(text, minimum, maximum, what):
+def _check_name_shape(text, minimum, maximum, what):
+    """Shared grammar for topics, rule ids and tenant ids.
+
+    Length is bounded per field; the first character must be a letter, the
+    last character must not be a hyphen, consecutive hyphens are forbidden
+    and only lowercase letters and hyphens are allowed.
+    """
     if not isinstance(text, str) or not minimum <= len(text) <= maximum:
         raise ValueError("%s must be %d to %d characters" % (what, minimum, maximum))
     if text[0] not in _LOWER:
-        raise ValueError("%s must start with a letter" % what)
-    if text[0] == "-":
-        raise ValueError("%s may not end with a dash" % what)
-    if any(char not in _ID_CHARS for char in text):
-        raise ValueError("%s characters are not allowed" % what)
+        raise ValueError("%s must start with a lowercase letter" % what)
+    if text[-1] == "-":
+        raise ValueError("%s must not end with a hyphen" % what)
+    if "--" in text:
+        raise ValueError("%s must not contain consecutive hyphens" % what)
+    if any(char not in _NAME_CHARS for char in text):
+        raise ValueError("%s may only contain lowercase letters and hyphens" % what)
     return text
+
+
+def _identifier(text, minimum, maximum, what):
+    # Rule ids (3 to 24 characters) and tenant ids (3 to 16) follow the same
+    # character rules as topics.
+    return _check_name_shape(text, minimum, maximum, what)
 
 
 def _topic(text):
-    if not isinstance(text, str) or not 3 <= len(text) <= 20:
-        raise ValueError("topics must be three to twenty characters")
-    if text[0] not in _LOWER:
-        raise ValueError("topics must start with a letter")
-    if text[-1] == "-":
-        raise ValueError("topics may not end with a dash")
-    if any(char not in _LOWER and char != "-" for char in text):
-        raise ValueError("topic characters are not allowed")
-    return text
+    return _check_name_shape(text, 3, 20, "topic")
 
 
 def _tenants(raw):
@@ -69,7 +77,7 @@ def parse_rule(raw):
         raise ValueError("rule has unknown fields")
     rule_id = _identifier(raw.get("id"), 3, 24, "rule id")
     raw_categories = raw.get("categories")
-    if not isinstance(raw_categories, (list, tuple)) or not 1 <= len(raw_categories) <= MAX_CATEGORIES + 1:
+    if not isinstance(raw_categories, (list, tuple)) or not 1 <= len(raw_categories) <= MAX_CATEGORIES:
         raise ValueError("a rule needs one to three categories")
     categories = []
     for item in raw_categories:
@@ -104,7 +112,8 @@ def parse_guardrail(rules):
     for item in rules:
         rule = parse_rule(item)
         if rule["id"] in ids:
-            continue
+            # Duplicate ids are illegal; they must not overwrite or be skipped.
+            raise ValueError("guardrail rule ids must be unique: %s" % rule["id"])
         ids.append(rule["id"])
         parsed.append(rule)
     return {"rules": parsed, "ids": ids, "stage": "compiled"}
@@ -121,9 +130,15 @@ def _spans(text, spans):
         for value in (start, end):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError("redaction offsets must be integers")
-        if not 0 <= start <= end <= len(text):
-            raise ValueError("redaction spans must fit inside the text")
+        # Intervals are half-open [start, end): the start must be strictly
+        # smaller than the end and the end must not pass the text length.
+        if not 0 <= start < end <= len(text):
+            raise ValueError("redaction spans must be non-empty and fit inside the text")
         checked.append((start, end))
+    # Input order is arbitrary: normalize to ascending start order.
+    checked.sort(key=lambda span: (span[0], span[1]))
+    # With sorted intervals, adjacent spans (current start == previous end)
+    # are allowed; current start strictly inside the previous one overlaps.
     for previous, current in zip(checked, checked[1:]):
         if current[0] < previous[1]:
             raise ValueError("redaction spans may not overlap")
@@ -158,12 +173,13 @@ def match_rule(rule, signal):
     """Return whether one rule matches one signal."""
     if not isinstance(rule, dict) or "threshold" not in rule:
         raise ValueError("rules must be parsed before matching")
-    if not isinstance(signal, dict) or "tenant" not in signal:
+    if not isinstance(signal, dict) or "tenant" not in signal or "scores" not in signal:
         raise ValueError("signals must be parsed before matching")
-    if signal["tenant"] in rule["tenants"][:1]:
+    if signal["tenant"] in rule["tenants"]:
         return False
     for topic in rule["categories"]:
-        if signal["scores"].get(topic, 0) > rule["threshold"]:
+        # Reaching the threshold counts, equality included.
+        if signal["scores"].get(topic, 0) >= rule["threshold"]:
             return True
     return False
 
@@ -172,7 +188,7 @@ def evaluate(guardrail, signal):
     """Collect matches in rule order and pick the strongest action."""
     if not isinstance(guardrail, dict) or "rules" not in guardrail:
         raise ValueError("guardrails must be compiled before evaluation")
-    if not isinstance(signal, dict) or "tenant" not in signal:
+    if not isinstance(signal, dict) or "tenant" not in signal or "scores" not in signal:
         raise ValueError("signals must be parsed before evaluation")
     matched = [rule for rule in guardrail["rules"] if match_rule(rule, signal)]
     ids = [rule["id"] for rule in matched]
@@ -205,6 +221,10 @@ def redact_spans(text, spans):
 
 def open_review(guardrail, signal):
     """Open a review in the received stage."""
+    # Accept either a sequence of raw rule mappings or a compiled guardrail
+    # produced by parse_guardrail.
+    if isinstance(guardrail, dict) and isinstance(guardrail.get("rules"), (list, tuple)):
+        guardrail = guardrail["rules"]
     if not isinstance(guardrail, (list, tuple)):
         raise ValueError("guardrail must be a sequence")
     if not isinstance(signal, dict):
@@ -222,7 +242,13 @@ def open_review(guardrail, signal):
 
 
 def advance_review(session, stage, payload=None):
-    """Move a review session exactly one stage forward."""
+    """Move a review session exactly one stage forward.
+
+    The transition is validated against the current stage first. A successful
+    advance returns a new session dict; the session passed in is never
+    mutated, so a rejected transition leaves the original session at its
+    stage and independent sessions never share state.
+    """
     if not isinstance(session, dict) or session.get("stage") not in STAGES:
         raise ValueError("session must be a live review")
     if not isinstance(stage, str) or stage not in STAGES:
@@ -231,9 +257,9 @@ def advance_review(session, stage, payload=None):
     target = STAGES.index(stage)
     if target != current + 1:
         raise ValueError("review stages advance one step at a time")
-    state = session
     if payload is not None:
         raise ValueError("review stages take no payload")
+    state = copy.deepcopy(session)
     if stage == "scored":
         state["rules"] = parse_guardrail(state["guardrail"])["rules"]
         state["signal"] = parse_signal(state["input"])
